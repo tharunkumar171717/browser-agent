@@ -1,5 +1,8 @@
 import {
+  attachFile,
   clickElement,
+  hideLabels,
+  showLabels,
   pressKeyOnPage,
   readText,
   runScript,
@@ -14,6 +17,7 @@ export interface ToolDef {
   description: string;
   parameters: Record<string, unknown>;
   risky?: boolean;
+  vision?: boolean; // only offered when screenshots are enabled
 }
 
 const obj = (properties: Record<string, unknown>, required: string[] = []) => ({
@@ -28,6 +32,13 @@ export const TOOLS: ToolDef[] = [
     description:
       "Snapshot the current tab: URL, title, visible text and a numbered list of interactive elements. Element numbers are only valid until the next get_page call or page change.",
     parameters: obj({}),
+  },
+  {
+    name: "screenshot",
+    description:
+      "Take a screenshot of the visible part of the current tab with every interactive element outlined and numbered (same numbers as get_page, which it also refreshes). Use it when the text snapshot is not enough: custom dropdowns, icons without labels, layout, images, charts, or to check what the page really looks like.",
+    parameters: obj({}),
+    vision: true,
   },
   {
     name: "click",
@@ -96,6 +107,24 @@ export const TOOLS: ToolDef[] = [
     risky: true,
   },
   {
+    name: "list_files",
+    description:
+      "List the files the user has made available for upload (name, size, type and an optional note). Call this before upload_file.",
+    parameters: obj({}),
+  },
+  {
+    name: "upload_file",
+    description:
+      "Attach one of the user's files to a file input on the page, without opening a file picker. id is the file input (or the Upload/Attach button next to it) from get_page; omit it if the page has a single file input.",
+    parameters: obj({ file: { type: "string", description: "Exact file name from list_files" }, id: { type: "number" } }, ["file"]),
+  },
+  {
+    name: "load_skill",
+    description:
+      "Load the full instructions of one of the user's saved skills (listed in the system prompt). Use it when the task matches a skill's description, then follow those instructions.",
+    parameters: obj({ name: { type: "string" } }, ["name"]),
+  },
+  {
     name: "wait",
     description: "Wait a number of seconds (max 15) for the page to update.",
     parameters: obj({ seconds: { type: "number" } }, ["seconds"]),
@@ -107,10 +136,31 @@ export const TOOLS: ToolDef[] = [
   },
 ];
 
-export const toOpenAITools = () =>
-  TOOLS.map((t) => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.parameters } }));
+export const toOpenAITools = (vision: boolean) =>
+  TOOLS.filter((t) => vision || !t.vision).map((t) => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.parameters } }));
 
 export const isRisky = (name: string) => !!TOOLS.find((t) => t.name === name)?.risky;
+
+export const FILE_SERVER = "http://127.0.0.1:7777";
+const FILE_HINT = `File server not reachable at ${FILE_SERVER}. Ask the user to run: npm run files -- ~/path/to/folder`;
+
+async function fetchFile(path: string): Promise<Response> {
+  let res: Response;
+  try {
+    res = await fetch(`${FILE_SERVER}${path}`);
+  } catch {
+    throw new Error(FILE_HINT);
+  }
+  if (!res.ok) throw new Error(`File server: HTTP ${res.status} ${await res.text()}`);
+  return res;
+}
+
+async function toBase64(blob: Blob): Promise<string> {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
 
 export class BrowserSession {
   tabId: number | null = null;
@@ -152,23 +202,48 @@ export class BrowserSession {
     return `${tab.title ?? ""} (${tab.url ?? ""})`;
   }
 
+  private async snapshotText(maxText: number) {
+    const s = await this.inPage(snapshotPage, [250, maxText]);
+    return [
+      `URL: ${s.url}`,
+      `Title: ${s.title}`,
+      `Scroll: ${s.scrollY}/${s.scrollHeight}`,
+      "",
+      "Interactive elements:",
+      ...s.elements,
+      ...(maxText ? ["", "Page text:", s.text] : []),
+    ].join("\n");
+  }
+
+  /** Labelled screenshot of the current tab as a JPEG data URL, plus the element list it labels. */
+  async screenshot(): Promise<{ text: string; image?: string }> {
+    try {
+      const tabId = this.requireTab();
+      const tab = await chrome.tabs.get(tabId);
+      // captureVisibleTab only sees the active tab of a window.
+      if (!tab.active) {
+        await chrome.tabs.update(tabId, { active: true });
+        await new Promise((r) => setTimeout(r, 300));
+      }
+      const text = await this.snapshotText(0);
+      await this.inPage(showLabels, []);
+      let image: string;
+      try {
+        image = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "jpeg", quality: 60 });
+      } finally {
+        await this.inPage(hideLabels, []).catch(() => {});
+      }
+      return { text: `${text}\n\n(The labelled screenshot follows in the next message.)`, image };
+    } catch (e) {
+      return { text: `Error: ${e instanceof Error ? e.message : String(e)}` };
+    }
+  }
+
   async run(name: string, args: Record<string, any>): Promise<string> {
     try {
       switch (name) {
-        case "get_page": {
-          const s = await this.inPage(snapshotPage, [250, 5000]);
-          return [
-            `URL: ${s.url}`,
-            `Title: ${s.title}`,
-            `Scroll: ${s.scrollY}/${s.scrollHeight}`,
-            "",
-            "Interactive elements:",
-            ...s.elements,
-            "",
-            "Page text:",
-            s.text,
-          ].join("\n");
-        }
+        case "get_page":
+          return await this.snapshotText(5000);
         case "click":
           return JSON.stringify(await this.inPage(clickElement, [Number(args.id)]));
         case "type":
@@ -212,6 +287,19 @@ export class BrowserSession {
         }
         case "run_js":
           return JSON.stringify(await this.inPage(runScript, [String(args.code)]));
+        case "list_files": {
+          const list: { name: string; size: number; type: string; note: string }[] = await (await fetchFile("/list")).json();
+          if (!list.length) return "The user's file folder is empty.";
+          return list.map((f) => `${f.name} (${f.type}, ${Math.round(f.size / 1024)} KB)${f.note ? ` — ${f.note}` : ""}`).join("\n");
+        }
+        case "upload_file": {
+          const file = String(args.file);
+          const res = await fetchFile(`/file/${encodeURIComponent(file)}`);
+          const mime = res.headers.get("Content-Type") ?? "application/octet-stream";
+          const b64 = await toBase64(await res.blob());
+          const id = args.id == null ? -1 : Number(args.id);
+          return JSON.stringify(await this.inPage(attachFile, [id, file, mime, b64]));
+        }
         case "wait":
           await new Promise((r) => setTimeout(r, Math.min(Number(args.seconds) || 1, 15) * 1000));
           return "Waited.";

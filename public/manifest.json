@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "OpenCode Browser Agent",
+  "name": "Browser Agent",
   "version": "0.1.0",
-  "description": "Tell an AI what to do in your browser. Powered by OpenCode Zen.",
+  "description": "Tell an AI what to do in your browser. Works with Gemini, OpenAI, OpenRouter, Groq, Ollama or any OpenAI-compatible API.",
   "action": { "default_title": "Open browser agent" },
   "side_panel": { "default_path": "sidepanel.html" },
   "background": { "service_worker": "background.js", "type": "module" },

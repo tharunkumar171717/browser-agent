@@ -6,6 +6,8 @@ export function snapshotPage(maxElements: number, maxText: number) {
     "a[href],button,input,textarea,select,summary,[role=button],[role=link],[role=tab]," +
     "[role=menuitem],[role=checkbox],[role=switch],[role=option],[role=combobox],[onclick],[contenteditable=''],[contenteditable=true]";
   const visible = (el: Element) => {
+    // File inputs are usually hidden behind a styled "Upload" button; keep them so upload_file can target them.
+    if ((el as HTMLInputElement).type === "file") return true;
     const r = el.getBoundingClientRect();
     if (r.width === 0 || r.height === 0) return false;
     const s = getComputedStyle(el);
@@ -142,4 +144,60 @@ export function runScript(code: string) {
   } catch (e) {
     return { ok: false, error: String(e) };
   }
+}
+
+export function attachFile(id: number, name: string, mime: string, base64: string) {
+  const isFile = (e: Element | null): e is HTMLInputElement =>
+    !!e && e.tagName === "INPUT" && (e as HTMLInputElement).type === "file";
+  let el: Element | null = id >= 0 ? document.querySelector(`[data-agent-id="${id}"]`) : null;
+  let input: HTMLInputElement | null = isFile(el) ? el : null;
+  // The model may pass the visible "Upload" button; look for the file input next to it.
+  for (let p = el; !input && p; p = p.parentElement) {
+    const found = p.querySelector('input[type="file"]');
+    if (isFile(found)) input = found;
+  }
+  if (!input) {
+    const all = Array.from(document.querySelectorAll('input[type="file"]')) as HTMLInputElement[];
+    if (all.length === 1) input = all[0];
+    else if (!all.length) return { ok: false, error: "No file input on this page. Click the upload/attach button first, then get_page." };
+    else return { ok: false, error: `${all.length} file inputs on the page; pass the id of the right one from get_page.` };
+  }
+  const bin = atob(base64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const dt = new DataTransfer();
+  dt.items.add(new File([bytes], name, { type: mime }));
+  input.files = dt.files;
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  input.dispatchEvent(new Event("change", { bubbles: true }));
+  return { ok: true, attached: name, files: input.files?.length ?? 0 };
+}
+
+// Draw numbered boxes over the elements numbered by snapshotPage, for a labelled screenshot.
+export function showLabels() {
+  document.getElementById("__agent_labels")?.remove();
+  const root = document.createElement("div");
+  root.id = "__agent_labels";
+  root.style.cssText = "position:fixed;inset:0;pointer-events:none;z-index:2147483647";
+  const colors = ["#e11d48", "#2563eb", "#16a34a", "#d97706", "#7c3aed", "#0891b2"];
+  document.querySelectorAll("[data-agent-id]").forEach((el) => {
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 || r.height === 0 || r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth) return;
+    const id = el.getAttribute("data-agent-id")!;
+    const c = colors[Number(id) % colors.length];
+    const box = document.createElement("div");
+    box.style.cssText = `position:fixed;left:${r.left}px;top:${r.top}px;width:${r.width}px;height:${r.height}px;outline:2px solid ${c};`;
+    const tag = document.createElement("div");
+    tag.textContent = id;
+    tag.style.cssText = `position:absolute;left:-2px;top:${r.top > 14 ? -14 : 0}px;background:${c};color:#fff;font:bold 11px/13px monospace;padding:0 3px;`;
+    box.appendChild(tag);
+    root.appendChild(box);
+  });
+  document.documentElement.appendChild(root);
+  return new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => done(true))));
+}
+
+export function hideLabels() {
+  document.getElementById("__agent_labels")?.remove();
+  return true;
 }

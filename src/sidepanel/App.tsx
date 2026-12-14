@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Agent, type AgentEvent } from "../lib/agent";
-import { DEFAULT_SETTINGS, loadSettings, type Settings } from "../lib/settings";
+import { DEFAULT_SETTINGS, expandSkill, loadSettings, skillSlug, type Settings } from "../lib/settings";
 import { SettingsView } from "./Settings";
 
-type Item = { kind: "user" | "assistant" | "done" | "error"; text: string } | { kind: "tool"; name: string; args: unknown; result: string };
+type Item = { kind: "user" | "assistant" | "done" | "error" | "status"; text: string } | { kind: "tool"; name: string; args: unknown; result: string };
 type Pending = { name: string; args: Record<string, unknown>; resolve: (ok: boolean) => void };
 
 export function App() {
@@ -26,7 +26,10 @@ export function App() {
     });
   }, []);
 
-  useEffect(() => bottom.current?.scrollIntoView({ behavior: "smooth" }), [items, pending]);
+  useEffect(() => {
+    // Braces matter: scrollIntoView may return a Promise, which React would treat as a cleanup function.
+    bottom.current?.scrollIntoView({ behavior: "smooth" });
+  }, [items, pending]);
 
   const agent = useMemo(
     () =>
@@ -36,6 +39,7 @@ export function App() {
           if (e.type === "assistant") setItems((p) => [...p, { kind: "assistant", text: e.text }]);
           else if (e.type === "tool") setItems((p) => [...p, { kind: "tool", name: e.name, args: e.args, result: e.result }]);
           else if (e.type === "done") setItems((p) => [...p, { kind: "done", text: e.summary }]);
+          else if (e.type === "status") setItems((p) => [...p, { kind: "status", text: e.text }]);
           else setItems((p) => [...p, { kind: "error", text: e.message }]);
         },
         (name, args) => new Promise<boolean>((resolve) => setPending({ name, args, resolve })),
@@ -47,9 +51,18 @@ export function App() {
     const text = input.trim();
     if (!text || running) return;
     setInput("");
+    let prompt = text;
+    if (/^\/[\w-]+/.test(text)) {
+      const hit = expandSkill(settings.skills, text);
+      if (!hit) {
+        setItems((p) => [...p, { kind: "error", text: `No skill "${text.split(/\s/)[0]}". Add it in settings (⚙).` }]);
+        return;
+      }
+      prompt = hit.prompt;
+    }
     setItems((p) => [...p, { kind: "user", text }]);
     setRunning(true);
-    await agent.run(text);
+    await agent.run(prompt);
     setRunning(false);
   };
 
@@ -63,6 +76,9 @@ export function App() {
     agent.reset();
     setItems([]);
   };
+
+  const slash = input.match(/^\/([\w-]*)$/);
+  const suggestions = slash ? settings.skills.filter((k) => skillSlug(k.name).startsWith(slash[1].toLowerCase())) : [];
 
   if (!loaded) return null;
 
@@ -91,12 +107,12 @@ export function App() {
               it.kind === "tool" ? (
                 <details key={i} className="tool">
                   <summary>
-                    {it.name} {JSON.stringify(it.args).slice(0, 80)}
+                    {it.name} {String(JSON.stringify(it.args) ?? "").slice(0, 80)}
                   </summary>
-                  <pre>{it.result.slice(0, 2000)}</pre>
+                  <pre>{String(it.result ?? "").slice(0, 2000)}</pre>
                 </details>
               ) : (
-                <div key={i} className={`msg ${it.kind}`}>{it.text}</div>
+                <div key={i} className={`msg ${it.kind}`}>{String(it.text ?? "")}</div>
               ),
             )}
             {running && !pending && <div className="hint">Working…</div>}
@@ -110,6 +126,15 @@ export function App() {
             )}
             <div ref={bottom} />
           </main>
+          {suggestions.length > 0 && (
+            <div className="suggest">
+              {suggestions.map((k) => (
+                <button key={k.name} onClick={() => setInput(`/${skillSlug(k.name)} `)} title={k.description}>
+                  /{skillSlug(k.name)} <span>{k.description}</span>
+                </button>
+              ))}
+            </div>
+          )}
           <footer>
             <textarea
               rows={3}
