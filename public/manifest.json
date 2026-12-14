@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "OpenCode Browser Agent",
+  "version": "0.1.0",
+  "description": "Tell an AI what to do in your browser. Powered by OpenCode Zen.",
+  "action": { "default_title": "Open browser agent" },
+  "side_panel": { "default_path": "sidepanel.html" },
+  "background": { "service_worker": "background.js", "type": "module" },
+  "permissions": ["sidePanel", "scripting", "activeTab", "tabs", "storage"],
+  "host_permissions": ["<all_urls>"],
+  "commands": {
+    "_execute_action": { "suggested_key": { "default": "Alt+A", "mac": "Alt+A" } }
+  }
+}
